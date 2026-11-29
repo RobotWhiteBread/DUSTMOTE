@@ -38,3 +38,13 @@ desktop.ini
 # Editors
 .vscode/
 .idea/
+
+# DUSTMOTE runtime & local tools
+tools/
+data/
+outputs/
+*.splat
+*.ksplat
+*.db
+*.db-shm
+*.db-wal
