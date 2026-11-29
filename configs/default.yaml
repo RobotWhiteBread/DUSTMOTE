@@ -2,11 +2,12 @@
 version: 1
 
 seed: 42
-iterations: 15000          # 15k (~5-8 min on RTX 4060); bump to 30000 for final polish
+iterations: 15000          # 15k (~25 min on RTX 4060). Raising it later continues from the last checkpoint
 val_every_n_frames: 8      # Hold out 1 in 8 frames for validation PSNR & preview renders
 val_interval: 2500         # Render validation grids & log PSNR at these steps
 log_interval: 250
 checkpoint_interval: 3000  # Resume support if interrupted
+keep_checkpoints: 2        # Older checkpoints are deleted (~350 MB each at 500k splats)
 
 # Spherical harmonics (degree 3 captures specular sheen on wood/metal/varnish)
 sh_degree: 3
@@ -37,6 +38,11 @@ default_strategy:
 # Loss weights
 ssim_lambda: 0.2
 random_background: false   # Set true if subject is masked on transparent/uniform bg
+
+# Antialiased (Mip-Splatting style) rasterization. Helps when the scene is viewed at a different
+# resolution or zoom than it was trained at. The web viewer reads this from the manifest and matches it;
+# other splat viewers may not support it, so it is off by default.
+antialiased: false
 
 # Learning rates (means_lr scales automatically by scene radius)
 lr:

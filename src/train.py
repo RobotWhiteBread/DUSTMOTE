@@ -203,13 +203,34 @@ def export_splat(splats: torch.nn.ParameterDict, path: Path):
     path.write_bytes(rec.tobytes())
 
 
-def save_checkpoint(ckpt_path: Path, step: int, splats: torch.nn.ParameterDict, optimizers: dict):
+def save_checkpoint(ckpt_path: Path, step: int, splats: torch.nn.ParameterDict, optimizers: dict, run_state: dict):
+    """run_state carries what a resumed run needs to report honestly: elapsed time, metrics, last val PSNR."""
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = ckpt_path.with_suffix(".pt.tmp")
     torch.save({
         "step": step,
         "splats": {k: v.detach().cpu() for k, v in splats.items()},
         "optimizers": {k: opt.state_dict() for k, opt in optimizers.items()},
-    }, ckpt_path)
+        "run_state": run_state,
+        "rng": {
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state(),
+            "numpy": np.random.get_state(),
+        },
+    }, tmp_path)
+    tmp_path.replace(ckpt_path)  # never leave a half-written checkpoint behind if interrupted mid-save
+
+
+def list_checkpoints(ckpt_dir: Path) -> list[Path]:
+    return sorted(ckpt_dir.glob("step_*.pt")) if ckpt_dir.exists() else []
+
+
+def prune_checkpoints(ckpt_dir: Path, keep: int):
+    """Each checkpoint is ~350 MB at 500k splats; only the newest few are useful for resuming."""
+    if keep <= 0:
+        return
+    for old in list_checkpoints(ckpt_dir)[:-keep]:
+        old.unlink(missing_ok=True)
 
 
 def train_scene(colmap_dir: Path, out_dir: Path, cfg_path: Path, resume: bool = True) -> dict:
@@ -236,18 +257,35 @@ def train_scene(colmap_dir: Path, out_dir: Path, cfg_path: Path, resume: bool = 
     optimizers = build_optimizers(splats, cfg, scene_scale)
 
     start_step = 0
-    if resume and ckpt_dir.exists():
-        ckpts = sorted(ckpt_dir.glob("step_*.pt"))
-        if ckpts:
-            latest = ckpts[-1]
-            print(f"[Train] Resuming from checkpoint: {latest.name}")
-            data = torch.load(latest, map_location=device, weights_only=False)
-            start_step = int(data["step"]) + 1
-            for k, tensor in data["splats"].items():
-                splats[k] = torch.nn.Parameter(tensor.to(device))
-            optimizers = build_optimizers(splats, cfg, scene_scale)
-            for k, state in data["optimizers"].items():
-                optimizers[k].load_state_dict(state)
+    prior_elapsed = 0.0
+    metrics_log = []
+    last_val_psnr = None
+    if not resume:
+        # A fresh run must not leave older, higher-numbered checkpoints around for a later resume to pick up.
+        for old in list_checkpoints(ckpt_dir):
+            old.unlink()
+    ckpts = list_checkpoints(ckpt_dir)
+    if resume and ckpts:
+        latest = ckpts[-1]
+        print(f"[Train] Resuming from checkpoint: {latest.name}")
+        data = torch.load(latest, map_location=device, weights_only=False)
+        start_step = int(data["step"]) + 1
+        for k, tensor in data["splats"].items():
+            splats[k] = torch.nn.Parameter(tensor.to(device))
+        optimizers = build_optimizers(splats, cfg, scene_scale)
+        for k, state in data["optimizers"].items():
+            optimizers[k].load_state_dict(state)
+        run_state = data.get("run_state", {})  # absent in checkpoints written before this was added
+        prior_elapsed = float(run_state.get("elapsed_seconds", 0.0))
+        metrics_log = list(run_state.get("metrics_log", []))
+        last_val_psnr = run_state.get("last_val_psnr")
+        if "rng" in data:
+            torch.set_rng_state(data["rng"]["torch"].cpu())
+            torch.cuda.set_rng_state(data["rng"]["cuda"].cpu())
+            np.random.set_state(data["rng"]["numpy"])
+        if start_step > int(cfg["iterations"]):
+            print(f"[Train] WARNING: checkpoint is at step {start_step}, past the configured "
+                  f"{cfg['iterations']} iterations. Exporting it as-is; use --fresh to retrain shorter.")
 
     strat_name = cfg.get("strategy", "mcmc").lower()
     if strat_name == "mcmc":
@@ -282,8 +320,16 @@ def train_scene(colmap_dir: Path, out_dir: Path, cfg_path: Path, resume: bool = 
     means_lr_final = cfg["lr"]["means_final"] * scene_scale
     ssim_win = create_ssim_window(device=device)
     ssim_lambda = float(cfg.get("ssim_lambda", 0.2))
-    metrics_log = []
-    t0 = time.time()
+    keep_ckpts = int(cfg.get("keep_checkpoints", 2))
+    sh_interval = int(cfg.get("sh_degree_interval", 1000))
+    # "antialiased" = gsplat's Mip-Splatting-style compensation. The web viewer must be told to match it,
+    # so the choice is recorded in train_summary.json / manifest.json and read back by viewer.html.
+    antialiased = bool(cfg.get("antialiased", False))
+    rasterize_mode = "antialiased" if antialiased else "classic"
+    t0 = time.time() - prior_elapsed  # elapsed time is cumulative across resumes
+
+    def run_state() -> dict:
+        return {"elapsed_seconds": time.time() - t0, "metrics_log": metrics_log, "last_val_psnr": last_val_psnr}
 
     def render_view(item, active_sh: int, bg: torch.Tensor):
         viewmat = item["viewmat"].unsqueeze(0).to(device)
@@ -302,6 +348,7 @@ def train_scene(colmap_dir: Path, out_dir: Path, cfg_path: Path, resume: bool = 
             sh_degree=active_sh,
             backgrounds=bg,
             packed=False,
+            rasterize_mode=rasterize_mode,
         )
         return renders, alphas, info
 
@@ -322,7 +369,7 @@ def train_scene(colmap_dir: Path, out_dir: Path, cfg_path: Path, resume: bool = 
                         Image.fromarray(pr_np).save(out_dir / "preview.png")
         return float(np.mean(psnrs))
 
-    last_val_psnr = 0.0
+    final_eval_done = False
     for step in range(start_step, max_steps):
         # Exponential decay on means LR
         t = step / max(max_steps - 1, 1)
@@ -330,7 +377,7 @@ def train_scene(colmap_dir: Path, out_dir: Path, cfg_path: Path, resume: bool = 
         for pg in optimizers["means"].param_groups:
             pg["lr"] = cur_means_lr
 
-        active_sh = min(step // int(cfg.get("sh_degree_interval", 1000)), sh_degree)
+        active_sh = min(step // sh_interval, sh_degree)
         item = train_items[np.random.randint(len(train_items))]
         gt = item["image"].unsqueeze(0).to(device)
         bg = torch.rand((1, 3), device=device) if cfg.get("random_background", False) else torch.zeros((1, 3), device=device)
@@ -382,13 +429,23 @@ def train_scene(colmap_dir: Path, out_dir: Path, cfg_path: Path, resume: bool = 
 
         if (step > 0 and step % int(cfg["val_interval"]) == 0) or step == max_steps - 1:
             last_val_psnr = evaluate(step, active_sh)
+            final_eval_done = step == max_steps - 1
             print(f"  >>> [VAL step {step}] PSNR = {last_val_psnr:.2f} dB (renders saved to {val_dir})")
 
         if step > 0 and step % int(cfg["checkpoint_interval"]) == 0:
-            save_checkpoint(ckpt_dir / f"step_{step:06d}.pt", step, splats, optimizers)
+            save_checkpoint(ckpt_dir / f"step_{step:06d}.pt", step, splats, optimizers, run_state())
+            prune_checkpoints(ckpt_dir, keep_ckpts)
+
+    final_step = max(max_steps, start_step) - 1
+    if not final_eval_done:
+        # e.g. resumed from a checkpoint that was already at the end: still report a real PSNR, not 0.
+        last_val_psnr = evaluate(final_step, min(final_step // sh_interval, sh_degree))
+        print(f"  >>> [VAL step {final_step}] PSNR = {last_val_psnr:.2f} dB")
 
     # Final checkpoint & exports
-    save_checkpoint(ckpt_dir / f"step_{max_steps:06d}.pt", max_steps - 1, splats, optimizers)
+    if start_step < max_steps:
+        save_checkpoint(ckpt_dir / f"step_{final_step + 1:06d}.pt", final_step, splats, optimizers, run_state())
+        prune_checkpoints(ckpt_dir, keep_ckpts)
     ply_path = out_dir / "scene.ply"
     splat_path = out_dir / "scene.splat"
     print(f"\n[Export] Writing {ply_path.name} and {splat_path.name} ({len(splats['means']):,} Gaussians)...")
@@ -399,6 +456,8 @@ def train_scene(colmap_dir: Path, out_dir: Path, cfg_path: Path, resume: bool = 
         "iterations": max_steps,
         "strategy": strat_name,
         "sh_degree": sh_degree,
+        "antialiased": antialiased,
+        "resumed_from_step": start_step if start_step > 0 else None,
         "num_gaussians": int(len(splats["means"])),
         "val_psnr_db": round(last_val_psnr, 2),
         "train_seconds": round(time.time() - t0, 1),

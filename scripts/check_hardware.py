@@ -1,4 +1,4 @@
-﻿import subprocess
+import subprocess
 import sys
 
 def check_nvidia_smi():
