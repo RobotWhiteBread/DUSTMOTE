@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DUSTMOTE Viewer</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #0e1014; color: #e8ecf1; font-family: system-ui, -apple-system, sans-serif; }
+    #hud {
+      position: fixed; top: 14px; left: 14px; z-index: 10;
+      background: rgba(14, 16, 20, 0.78); backdrop-filter: blur(8px);
+      border: 1px solid rgba(255,255,255,0.12); border-radius: 10px;
+      padding: 12px 16px; max-width: 340px; font-size: 13px; line-height: 1.5;
+    }
+    #hud h1 { font-size: 15px; letter-spacing: 0.06em; margin-bottom: 4px; }
+    #hud .meta { color: #9aa4b2; font-size: 12px; margin-bottom: 10px; }
+    #hud .controls { display: flex; gap: 8px; flex-wrap: wrap; }
+    button, a.btn {
+      background: #1f2630; color: #e8ecf1; border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; text-decoration: none;
+    }
+    button:hover, a.btn:hover { background: #2d3748; }
+    #status { margin-top: 8px; color: #7dd3fc; font-size: 12px; }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+      "@mkkellogg/gaussian-splats-3d": "https://cdn.jsdelivr.net/npm/@mkkellogg/gaussian-splats-3d@0.4.7/build/gaussian-splats-3d.module.js"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="hud">
+    <h1 id="title">DUSTMOTE</h1>
+    <div class="meta" id="meta">Left-drag: orbit · Right-drag: pan · Scroll: zoom</div>
+    <div class="controls">
+      <a class="btn" href="../outputs/index.html">← Gallery</a>
+      <button id="toggleFmt">Switch .ply / .splat</button>
+      <button id="flipUp">Flip Y-Up</button>
+      <button id="resetCam">Reset View</button>
+    </div>
+    <div id="status">Loading splat scene...</div>
+  </div>
+
+  <script type="module">
+    import * as GaussianSplats3D from "@mkkellogg/gaussian-splats-3d";
+
+    const params = new URLSearchParams(window.location.search);
+    const sceneName = params.get("scene") || "";
+    let fmt = params.get("fmt") || "ply"; // ply preserves full SH; splat is faster to download
+    let flipY = params.get("flip") === "1";
+
+    const titleEl = document.getElementById("title");
+    const statusEl = document.getElementById("status");
+    titleEl.textContent = sceneName ? `DUSTMOTE // ${sceneName}` : "DUSTMOTE Viewer";
+
+    if (!sceneName) {
+      statusEl.textContent = "No ?scene= specified. Open a capture from the gallery.";
+      throw new Error("Missing ?scene= query parameter");
+    }
+
+    const fileUrl = `../outputs/${encodeURIComponent(sceneName)}/scene.${fmt}`;
+    const viewer = new GaussianSplats3D.Viewer({
+      cameraUp: flipY ? [0, 1, 0] : [0, -1, 0], // COLMAP convention is Y-down
+      initialCameraPosition: [0, -1, 4],
+      initialCameraLookAt: [0, 0, 0],
+      sharedMemoryForWorkers: Boolean(window.crossOriginIsolated),
+      sphericalHarmonicsDegree: fmt === "ply" ? 3 : 0,
+      antialiased: true,
+    });
+
+    viewer.addSplatScene(fileUrl, {
+      splatAlphaRemovalThreshold: 5,
+      showLoadingUI: true,
+      progressiveLoad: true,
+    })
+    .then(() => {
+      viewer.start();
+      statusEl.textContent = `Loaded scene.${fmt} (${window.crossOriginIsolated ? "WASM threads" : "single-thread"})`;
+    })
+    .catch((err) => {
+      statusEl.style.color = "#f87171";
+      statusEl.textContent = `Failed to load ${fileUrl}: ${err.message}`;
+      console.error(err);
+    });
+
+    document.getElementById("toggleFmt").onclick = () => {
+      params.set("fmt", fmt === "ply" ? "splat" : "ply");
+      window.location.search = params.toString();
+    };
+    document.getElementById("flipUp").onclick = () => {
+      params.set("flip", flipY ? "0" : "1");
+      window.location.search = params.toString();
+    };
+    document.getElementById("resetCam").onclick = () => window.location.reload();
+  </script>
+</body>
+</html>

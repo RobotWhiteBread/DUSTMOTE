@@ -1,0 +1,49 @@
+# DUSTMOTE training configuration — single object on plain background (8GB VRAM tuned)
+version: 1
+
+seed: 42
+iterations: 15000          # 15k (~5-8 min on RTX 4060); bump to 30000 for final polish
+val_every_n_frames: 8      # Hold out 1 in 8 frames for validation PSNR & preview renders
+val_interval: 2500         # Render validation grids & log PSNR at these steps
+log_interval: 250
+checkpoint_interval: 3000  # Resume support if interrupted
+
+# Spherical harmonics (degree 3 captures specular sheen on wood/metal/varnish)
+sh_degree: 3
+sh_degree_interval: 1000   # Ramp SH degree every 1000 steps
+
+# Densification strategy: "mcmc" (recommended for 8GB VRAM) or "default"
+strategy: mcmc
+mcmc:
+  cap_max: 500000          # Hard VRAM ceiling; increase to 800000 for intricate furniture joinery
+  noise_lr: 500000.0
+  refine_start_iter: 500
+  refine_stop_iter: 12000
+  refine_every: 100
+  min_opacity: 0.005
+  opacity_reg: 0.01
+  scale_reg: 0.01
+
+default_strategy:
+  prune_opa: 0.005
+  grow_grad2d: 0.0002
+  grow_scale3d: 0.01
+  prune_scale3d: 0.1
+  refine_start_iter: 500
+  refine_stop_iter: 10000
+  reset_every: 3000
+  refine_every: 100
+
+# Loss weights
+ssim_lambda: 0.2
+random_background: false   # Set true if subject is masked on transparent/uniform bg
+
+# Learning rates (means_lr scales automatically by scene radius)
+lr:
+  means_init: 0.00016
+  means_final: 0.0000016
+  scales: 0.005
+  quats: 0.001
+  opacities: 0.05
+  sh0: 0.0025
+  shN: 0.000125
