@@ -28,7 +28,8 @@ def find_colmap() -> str:
             return str(matches[0])
     raise RuntimeError(
         "COLMAP not found on PATH or in tools/colmap.\n"
-        "Run Block 1 or install COLMAP Windows CUDA from https://github.com/colmap/colmap/releases"
+        "Download the Windows CUDA build from https://github.com/colmap/colmap/releases and either "
+        "put it on PATH or unzip it into tools/colmap/."
     )
 
 
@@ -41,7 +42,45 @@ def run_colmap(colmap_bin: str, args: list[str], stage_name: str):
         raise RuntimeError(f"COLMAP failed during '{stage_name}' (exit {res.returncode}):\n{tail}")
 
 
-def extract_frames(video_path: Path, raw_frames_dir: Path, fps: float, max_dim: int) -> list[Path]:
+# Transfer functions that mean "this is HDR video" (HLG and PQ). Recent phones, Pixels included,
+# record 10-bit HLG by default; extracting those frames without tone-mapping gives flat, color-cast
+# images (BT.2020 colors read as BT.709), which hurts both feature matching and splat colors.
+HDR_TRANSFERS = {"arib-std-b67", "smpte2084"}
+
+# Linearize -> convert BT.2020 primaries to BT.709 -> Hable tone-map -> back to SDR BT.709.
+HDR_TONEMAP_VF = (
+    "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+    "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
+)
+
+
+def probe_video_color(ffmpeg: str, video_path: Path) -> dict:
+    """Return the first video stream's color tags (empty dict if ffprobe is unavailable)."""
+    ffprobe = shutil.which("ffprobe") or str(Path(ffmpeg).with_name(Path(ffmpeg).name.replace("ffmpeg", "ffprobe")))
+    try:
+        out = subprocess.check_output([
+            ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=pix_fmt,color_transfer,color_primaries,color_space",
+            "-of", "json", str(video_path),
+        ], text=True)
+        streams = json.loads(out).get("streams", [])
+        return streams[0] if streams else {}
+    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError):
+        return {}
+
+
+def ffmpeg_has_filters(ffmpeg: str, names: list[str]) -> bool:
+    try:
+        out = subprocess.check_output([ffmpeg, "-hide_banner", "-filters"], text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    available = {line.split()[1] for line in out.splitlines() if len(line.split()) > 2}
+    return all(n in available for n in names)
+
+
+def extract_frames(
+    video_path: Path, raw_frames_dir: Path, fps: float, max_dim: int, tonemap: bool = True,
+) -> tuple[list[Path], dict]:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("ffmpeg not found on PATH.")
@@ -49,16 +88,39 @@ def extract_frames(video_path: Path, raw_frames_dir: Path, fps: float, max_dim: 
         shutil.rmtree(raw_frames_dir)
     raw_frames_dir.mkdir(parents=True, exist_ok=True)
 
+    color = probe_video_color(ffmpeg, video_path)
+    is_hdr = color.get("color_transfer") in HDR_TRANSFERS
+    color_info = {
+        "pix_fmt": color.get("pix_fmt"),
+        "color_transfer": color.get("color_transfer"),
+        "color_primaries": color.get("color_primaries"),
+        "hdr": is_hdr,
+        "tonemapped": False,
+    }
+
     vf_parts = [f"fps={fps}"]
     if max_dim and max_dim > 0:
         # Scale longest edge to max_dim, keep aspect ratio, ensure even dims
         vf_parts.append(
             f"scale='if(gte(iw,ih),min({max_dim},iw),-2)':'if(gte(iw,ih),-2,min({max_dim},ih))'"
         )
+    if is_hdr:
+        if not tonemap:
+            print(f"[ffmpeg] WARNING: HDR video ({color_info['color_transfer']}) and tone-mapping is off; "
+                  "frames will look flat with a color cast.")
+        elif ffmpeg_has_filters(ffmpeg, ["zscale", "tonemap"]):
+            vf_parts.append(HDR_TONEMAP_VF)
+            color_info["tonemapped"] = True
+            print(f"[ffmpeg] HDR video detected ({color_info['color_transfer']}, {color_info['color_primaries']}); "
+                  "tone-mapping frames to SDR BT.709.")
+        else:
+            print("[ffmpeg] WARNING: HDR video detected but this ffmpeg build lacks the zscale/tonemap filters "
+                  "(install a 'full' or 'essentials' build from gyan.dev). Frames will have a color cast. "
+                  "Better still: turn off 10-bit HDR video in the camera app before capturing.")
     vf = ",".join(vf_parts)
 
     cmd = [
-        ffmpeg, "-y", "-hide_banner", "-loglevel", "warning",
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(video_path),
         "-vf", vf,
         "-qscale:v", "2",
@@ -71,7 +133,7 @@ def extract_frames(video_path: Path, raw_frames_dir: Path, fps: float, max_dim: 
     frames = sorted(raw_frames_dir.glob("frame_*.jpg"))
     if not frames:
         raise RuntimeError(f"ffmpeg extracted 0 frames from {video_path}. Check the video file.")
-    return frames
+    return frames, color_info
 
 
 def laplacian_sharpness(img_path: Path) -> float:
@@ -81,7 +143,81 @@ def laplacian_sharpness(img_path: Path) -> float:
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
-def print_sharpness_report(scores: np.ndarray, threshold: float, kept: int, total: int):
+def longest_drop_run(keep: np.ndarray) -> int:
+    longest = current = 0
+    for k in keep:
+        current = 0 if k else current + 1
+        longest = max(longest, current)
+    return longest
+
+
+def select_sharp_frames(
+    scores: np.ndarray,
+    blur_ratio: float = 0.7,
+    blur_window: int = 4,
+    blur_threshold: float = 0.0,
+    auto_percentile: float | None = None,
+    max_gap: int = 2,
+) -> tuple[np.ndarray, list[int]]:
+    """Decide which frames to keep. Returns (keep mask, indices rescued to close coverage gaps).
+
+    Variance-of-Laplacian depends heavily on resolution and on how textured the subject is from each
+    side, so one global threshold tends to wipe out whole stretches of an orbit. By default each
+    frame is compared with the median of its neighbours (+/- blur_window frames) instead.
+    """
+    n = len(scores)
+    if auto_percentile is not None:
+        keep = scores >= np.percentile(scores, auto_percentile)
+    else:
+        local_median = np.array([
+            np.median(scores[max(0, i - blur_window): min(n, i + blur_window + 1)]) for i in range(n)
+        ])
+        keep = scores >= blur_ratio * local_median
+    if blur_threshold > 0:
+        keep &= scores >= blur_threshold
+
+    # Coverage guard: never drop more than max_gap consecutive frames.
+    rescued: list[int] = []
+    if max_gap >= 0:
+        i = 0
+        while i < n:
+            if keep[i]:
+                i += 1
+                continue
+            j = i
+            while j < n and not keep[j]:
+                j += 1
+            if j - i > max_gap:
+                for pos in _rescue_run(scores[i:j], max_gap):
+                    keep[i + pos] = True
+                    rescued.append(i + pos)
+            i = j
+    return keep, sorted(rescued)
+
+
+def _rescue_run(run_scores: np.ndarray, max_gap: int) -> list[int]:
+    """Pick the fewest frames from a run of dropped frames so that no gap exceeds max_gap,
+    preferring the sharpest frames among the minimal choices. Small DP over positions -1..L,
+    where -1 and L are the kept frames bounding the run."""
+    L = len(run_scores)
+    step = max_gap + 1
+    # best[k] = (frames rescued, -sum of their sharpness) for a selection ending with a kept frame at k-1
+    best = [(0, 0.0)] + [(10**9, 0.0)] * (L + 1)
+    prev = [-1] * (L + 2)
+    for k in range(1, L + 2):
+        gain = (0, 0.0) if k == L + 1 else (1, -float(run_scores[k - 1]))
+        for j in range(max(0, k - step), k):
+            cand = (best[j][0] + gain[0], best[j][1] + gain[1])
+            if cand < best[k]:
+                best[k], prev[k] = cand, j
+    picks, k = [], prev[L + 1]
+    while k > 0:
+        picks.append(k - 1)
+        k = prev[k]
+    return sorted(picks)
+
+
+def print_sharpness_report(scores: np.ndarray, threshold: float | None, kept: int, total: int):
     pcts = np.percentile(scores, [0, 10, 25, 50, 75, 90, 100])
     print("\n--- Sharpness Distribution (Variance of Laplacian) ---")
     print(
@@ -92,53 +228,71 @@ def print_sharpness_report(scores: np.ndarray, threshold: float, kept: int, tota
     peak = max(int(hist.max()), 1)
     for count, lo, hi in zip(hist, edges[:-1], edges[1:]):
         bar = "#" * int(round(32 * count / peak))
-        marker = " <-- threshold" if lo <= threshold <= hi else ""
+        marker = " <-- threshold" if threshold is not None and lo <= threshold <= hi else ""
         print(f"  [{lo:7.1f} - {hi:7.1f}] | {bar:<32} ({count}){marker}")
-    print(f"Kept {kept}/{total} frames ({100.0 * kept / total:.1f}%) above threshold={threshold:.1f}")
+    print(f"Kept {kept}/{total} frames ({100.0 * kept / total:.1f}%)")
 
 
 def filter_blurry_frames(
     raw_frames: list[Path],
     kept_dir: Path,
+    blur_ratio: float,
+    blur_window: int,
     blur_threshold: float,
     auto_percentile: float | None,
+    max_gap: int,
     min_frames: int,
 ) -> dict:
-    scores_list = [(p, laplacian_sharpness(p)) for p in raw_frames]
-    scores = np.array([s for _, s in scores_list], dtype=np.float64)
+    scores = np.array([laplacian_sharpness(p) for p in raw_frames], dtype=np.float64)
 
-    effective_threshold = blur_threshold
+    keep, rescued = select_sharp_frames(
+        scores, blur_ratio=blur_ratio, blur_window=blur_window, blur_threshold=blur_threshold,
+        auto_percentile=auto_percentile, max_gap=max_gap,
+    )
     if auto_percentile is not None:
-        effective_threshold = float(np.percentile(scores, auto_percentile))
-        print(f"[Blur filter] Auto threshold at p{auto_percentile:.0f} = {effective_threshold:.1f}")
+        global_threshold = float(np.percentile(scores, auto_percentile))
+        mode = f"global p{auto_percentile:g} (threshold {global_threshold:.1f})"
+    else:
+        global_threshold = blur_threshold if blur_threshold > 0 else None
+        mode = f"relative ({blur_ratio:g} x median of +/-{blur_window} neighbours)"
+    print(f"[Blur filter] Mode: {mode}" + (f", absolute floor {blur_threshold:g}" if blur_threshold > 0 else ""))
 
     if kept_dir.exists():
         shutil.rmtree(kept_dir)
     kept_dir.mkdir(parents=True, exist_ok=True)
-
-    kept_files, dropped_files = [], []
-    for path, score in scores_list:
-        if score >= effective_threshold:
+    for path, k in zip(raw_frames, keep):
+        if k:
             shutil.copy2(path, kept_dir / path.name)
-            kept_files.append({"frame": path.name, "sharpness": round(score, 2)})
-        else:
-            dropped_files.append({"frame": path.name, "sharpness": round(score, 2)})
 
-    print_sharpness_report(scores, effective_threshold, len(kept_files), len(raw_frames))
+    kept_names = [p.name for p, k in zip(raw_frames, keep) if k]
+    dropped_names = [p.name for p, k in zip(raw_frames, keep) if not k]
+    rescued_names = [raw_frames[i].name for i in rescued]
 
-    if len(kept_files) < min_frames:
+    print_sharpness_report(scores, global_threshold, len(kept_names), len(raw_frames))
+    print(f"Longest run of dropped frames: {longest_drop_run(keep)} (max allowed: {max_gap if max_gap >= 0 else 'off'})")
+    if rescued_names:
+        print(f"[Blur filter] WARNING: kept {len(rescued_names)} below-par frame(s) to avoid coverage gaps: "
+              + ", ".join(rescued_names[:10]) + (" ..." if len(rescued_names) > 10 else ""))
+        if len(rescued_names) > 0.1 * len(raw_frames):
+            print("[Blur filter] WARNING: that is a lot of rescued frames. Parts of this capture are blurry; "
+                  "a slower re-shoot will reconstruct better.")
+
+    if len(kept_names) < min_frames:
         raise RuntimeError(
-            f"BLUR FILTER FAILURE: Only {len(kept_files)}/{len(raw_frames)} frames survived "
-            f"threshold={effective_threshold:.1f} (minimum required: {min_frames}).\n"
-            f"Either your capture has heavy motion blur (re-shoot slower with higher shutter speed) "
-            f"or lower --blur-threshold (median sharpness was {np.median(scores):.1f})."
+            f"BLUR FILTER FAILURE: Only {len(kept_names)}/{len(raw_frames)} frames survived "
+            f"(minimum required: {min_frames}).\n"
+            f"Either the capture is too short (raise --fps) or it has heavy motion blur "
+            f"(re-shoot slower with a higher shutter speed). Median sharpness was {np.median(scores):.1f}."
         )
 
     return {
+        "mode": "global_percentile" if auto_percentile is not None else "relative",
         "total_extracted": len(raw_frames),
-        "kept_count": len(kept_files),
-        "dropped_blur_count": len(dropped_files),
-        "threshold": round(effective_threshold, 2),
+        "kept_count": len(kept_names),
+        "dropped_blur_count": len(dropped_names),
+        "rescued_count": len(rescued_names),
+        "longest_drop_run": longest_drop_run(keep),
+        "threshold": round(global_threshold, 2) if global_threshold is not None else None,
         "sharpness_stats": {
             "min": round(float(scores.min()), 2),
             "p10": round(float(np.percentile(scores, 10)), 2),
@@ -146,8 +300,9 @@ def filter_blurry_frames(
             "p90": round(float(np.percentile(scores, 90)), 2),
             "max": round(float(scores.max()), 2),
         },
-        "kept_frames": [f["frame"] for f in kept_files],
-        "dropped_blur_frames": [f["frame"] for f in dropped_files],
+        "kept_frames": kept_names,
+        "dropped_blur_frames": dropped_names,
+        "rescued_frames": rescued_names,
     }
 
 
@@ -227,6 +382,9 @@ def run_sfm_and_validate(
     registered_names = {img.name for img in best_imgs.values()}
     dropped_names = [name for name in input_frames if name not in registered_names]
     reg_ratio = reg_count / max(len(input_frames), 1)
+    # COLMAP sometimes leaves tiny extra models made only of frames the main model also registered.
+    # Those are harmless. The orbit has really split only if frames ended up outside the main model.
+    orphaned_names = sorted({img.name for s in model_stats[1:] for img in s[4].values()} - registered_names)
 
     # Check camera translation vs scene depth (detect pure-rotation degenerate capture)
     centers = np.stack([img.camera_center() for img in best_imgs.values()], axis=0)
@@ -236,7 +394,11 @@ def run_sfm_and_validate(
     baseline_ratio = cam_spread / max(median_dist, 1e-6)
 
     print("\n--- COLMAP Reconstruction Validation ---")
-    print(f"Sub-models produced:     {len(submodels)} (largest: {best_sub.name})")
+    extra_note = ""
+    if len(submodels) > 1:
+        extra_note = (f"; {len(orphaned_names)} frame(s) only in the others" if orphaned_names
+                      else "; the others only repeat frames of the largest, ignored")
+    print(f"Sub-models produced:     {len(submodels)} (largest: {best_sub.name}{extra_note})")
     print(f"Registered frames:       {reg_count}/{len(input_frames)} ({100.0 * reg_ratio:.1f}%)")
     print(f"Dropped frames:          {len(dropped_names)}")
     print(f"Sparse 3D points:        {pt_count}")
@@ -247,10 +409,11 @@ def run_sfm_and_validate(
         print(f"Dropped frame sample:    {preview}")
 
     failures = []
-    if len(submodels) > 1:
+    if orphaned_names:
         sizes = [f"{s[0].name}:{s[1]} imgs" for s in model_stats]
         failures.append(
-            f"SPLIT RECONSTRUCTION: COLMAP fragmented into {len(submodels)} disconnected models ({', '.join(sizes)}). "
+            f"SPLIT RECONSTRUCTION: COLMAP fragmented into {len(submodels)} disconnected models ({', '.join(sizes)}); "
+            f"{len(orphaned_names)} frame(s) are only in the smaller ones. "
             "Your orbit likely had a gap, sudden jump, or blurry section breaking loop closure."
         )
     if reg_ratio < min_reg_ratio:
@@ -298,6 +461,7 @@ def run_sfm_and_validate(
 
     return {
         "submodels": len(submodels),
+        "frames_only_in_smaller_submodels": orphaned_names,
         "input_frames": len(input_frames),
         "registered_frames": reg_count,
         "dropped_frames": len(dropped_names),
@@ -315,23 +479,28 @@ def preprocess_video(
     out_dir: Path,
     fps: float = 2.0,
     max_dim: int = 1600,
-    blur_threshold: float = 80.0,
+    blur_ratio: float = 0.7,
+    blur_window: int = 4,
+    blur_threshold: float = 0.0,
     auto_percentile: float | None = None,
+    max_gap: int = 2,
     min_frames: int = 25,
     matcher: str = "exhaustive",
     camera_model: str = "OPENCV",
     min_reg_ratio: float = 0.85,
     max_reproj_err: float = 1.5,
     use_gpu: bool = True,
+    tonemap: bool = True,
 ) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_dir = out_dir / "frames_raw"
     kept_dir = out_dir / "frames_sharp"
 
-    raw_frames = extract_frames(video_path, raw_dir, fps=fps, max_dim=max_dim)
+    raw_frames, color_info = extract_frames(video_path, raw_dir, fps=fps, max_dim=max_dim, tonemap=tonemap)
     blur_report = filter_blurry_frames(
-        raw_frames, kept_dir, blur_threshold=blur_threshold,
-        auto_percentile=auto_percentile, min_frames=min_frames,
+        raw_frames, kept_dir, blur_ratio=blur_ratio, blur_window=blur_window,
+        blur_threshold=blur_threshold, auto_percentile=auto_percentile,
+        max_gap=max_gap, min_frames=min_frames,
     )
     sfm_report = run_sfm_and_validate(
         kept_dir, out_dir, matcher=matcher, camera_model=camera_model,
@@ -343,11 +512,16 @@ def preprocess_video(
         "params": {
             "fps": fps,
             "max_dim": max_dim,
+            "blur_ratio": blur_ratio,
+            "blur_window": blur_window,
             "blur_threshold": blur_threshold,
             "auto_percentile": auto_percentile,
+            "max_gap": max_gap,
             "matcher": matcher,
             "camera_model": camera_model,
+            "tonemap": tonemap,
         },
+        "color": color_info,
         "blur": blur_report,
         "colmap": sfm_report,
     }
@@ -357,14 +531,29 @@ def preprocess_video(
     return report
 
 
+def add_blur_args(p: argparse.ArgumentParser):
+    """Frame-selection flags, shared by this script and `dustmote.py run`."""
+    p.add_argument("--blur-ratio", type=float, default=0.7,
+                   help="Drop frames whose sharpness is below this fraction of their neighbours' median (default: 0.7)")
+    p.add_argument("--blur-window", type=int, default=4,
+                   help="Neighbours on each side used for that median (default: 4)")
+    p.add_argument("--blur-threshold", type=float, default=0.0,
+                   help="Optional absolute sharpness floor; 0 disables it. Scale depends on resolution and subject")
+    p.add_argument("--auto-percentile", type=float, default=None,
+                   help="Use one global cutoff instead: drop the bottom X%% of frames by sharpness")
+    p.add_argument("--max-gap", type=int, default=2,
+                   help="Never drop more than this many consecutive frames; -1 disables (default: 2)")
+    p.add_argument("--no-tonemap", action="store_true",
+                   help="Do not tone-map HDR (HLG/PQ) video to SDR during frame extraction")
+
+
 def main():
     p = argparse.ArgumentParser(description="DUSTMOTE Phase 1: Video -> Sharp Frames -> Validated COLMAP")
     p.add_argument("video", type=Path, help="Input phone video (.mp4/.mov)")
     p.add_argument("--out-dir", type=Path, required=True, help="Scene working directory")
     p.add_argument("--fps", type=float, default=2.0, help="Frame extraction rate (default: 2.0)")
     p.add_argument("--max-dim", type=int, default=1600, help="Max image dimension px (default: 1600 for 8GB VRAM)")
-    p.add_argument("--blur-threshold", type=float, default=80.0, help="Min variance-of-Laplacian sharpness")
-    p.add_argument("--auto-percentile", type=float, default=None, help="Optional: drop bottom X%% sharpest frames instead of fixed threshold")
+    add_blur_args(p)
     p.add_argument("--min-frames", type=int, default=25, help="Minimum surviving frames required")
     p.add_argument("--matcher", choices=["exhaustive", "sequential"], default="exhaustive")
     p.add_argument("--camera-model", default="OPENCV")
@@ -378,14 +567,18 @@ def main():
         out_dir=args.out_dir,
         fps=args.fps,
         max_dim=args.max_dim,
+        blur_ratio=args.blur_ratio,
+        blur_window=args.blur_window,
         blur_threshold=args.blur_threshold,
         auto_percentile=args.auto_percentile,
+        max_gap=args.max_gap,
         min_frames=args.min_frames,
         matcher=args.matcher,
         camera_model=args.camera_model,
         min_reg_ratio=args.min_reg_ratio,
         max_reproj_err=args.max_reproj_err,
         use_gpu=not args.cpu_colmap,
+        tonemap=not args.no_tonemap,
     )
 
 

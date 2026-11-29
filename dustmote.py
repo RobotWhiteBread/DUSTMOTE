@@ -24,7 +24,8 @@ def git_info() -> dict:
             return "unknown"
     commit = _run(["rev-parse", "HEAD"])
     short = _run(["rev-parse", "--short", "HEAD"])
-    dirty = bool(_run(["status", "--porcelain"]))
+    status = _run(["status", "--porcelain"])
+    dirty = None if status == "unknown" else bool(status)  # None = git unavailable, not "has changes"
     return {"commit": commit, "short": short, "dirty": dirty}
 
 
@@ -124,21 +125,32 @@ def cmd_run(args):
             out_dir=scene_dir,
             fps=args.fps,
             max_dim=args.max_dim,
+            blur_ratio=args.blur_ratio,
+            blur_window=args.blur_window,
             blur_threshold=args.blur_threshold,
             auto_percentile=args.auto_percentile,
+            max_gap=args.max_gap,
             matcher=args.matcher,
             min_reg_ratio=args.min_reg_ratio,
             max_reproj_err=args.max_reproj_err,
+            tonemap=not args.no_tonemap,
         )
         state["preprocess_done"] = True
         state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
     # Stage 2: Train gsplat (internally resumes from checkpoints/step_*.pt)
     colmap_dir = Path(preprocess_report["colmap"]["undistorted_dir"])
-    if state.get("train_done") and (scene_dir / "scene.ply").exists() and not args.fresh:
-        print(f"[Resume] Skipping Phase 2 (already trained for '{scene_name}').")
-        train_summary = json.loads((scene_dir / "train_summary.json").read_text(encoding="utf-8"))
+    summary_path = scene_dir / "train_summary.json"
+    prev_summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
+    wanted_iters = int(yaml.safe_load(args.config.read_text(encoding="utf-8"))["iterations"])
+    if (state.get("train_done") and (scene_dir / "scene.ply").exists() and not args.fresh
+            and prev_summary.get("iterations") == wanted_iters):
+        print(f"[Resume] Skipping Phase 2 (already trained to {wanted_iters} steps for '{scene_name}').")
+        train_summary = prev_summary
     else:
+        if state.get("train_done") and not args.fresh:
+            print(f"[Resume] Config asks for {wanted_iters} iterations (last run: {prev_summary.get('iterations')}); "
+                  "continuing from the latest checkpoint.")
         train_summary = train_scene(
             colmap_dir=colmap_dir,
             out_dir=scene_dir,
@@ -193,6 +205,8 @@ def cmd_serve(args):
 
 
 def main():
+    from src.preprocess import add_blur_args
+
     parser = argparse.ArgumentParser(prog="dustmote", description="DUSTMOTE: Phone video -> 3D Gaussian Splat web scene")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -202,8 +216,7 @@ def main():
     r.add_argument("--config", type=Path, default=ROOT / "configs/default.yaml")
     r.add_argument("--fps", type=float, default=2.0)
     r.add_argument("--max-dim", type=int, default=1600)
-    r.add_argument("--blur-threshold", type=float, default=80.0)
-    r.add_argument("--auto-percentile", type=float, default=None)
+    add_blur_args(r)
     r.add_argument("--matcher", choices=["exhaustive", "sequential"], default="exhaustive")
     r.add_argument("--min-reg-ratio", type=float, default=0.85)
     r.add_argument("--max-reproj-err", type=float, default=1.5)

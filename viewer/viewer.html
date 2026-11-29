@@ -62,14 +62,24 @@
       throw new Error("Missing ?scene= query parameter");
     }
 
-    const fileUrl = `../outputs/${encodeURIComponent(sceneName)}/scene.${fmt}`;
+    const sceneDir = `../outputs/${encodeURIComponent(sceneName)}`;
+    const fileUrl = `${sceneDir}/scene.${fmt}`;
+
+    // The viewer's antialiasing compensation is only correct for scenes trained with gsplat's
+    // "antialiased" rasterize mode, so follow what the trainer recorded in the manifest.
+    const manifest = await fetch(`${sceneDir}/manifest.json`)
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null);
+    const trainedAntialiased = manifest?.train?.antialiased === true;
+
     const viewer = new GaussianSplats3D.Viewer({
       cameraUp: flipY ? [0, 1, 0] : [0, -1, 0], // COLMAP convention is Y-down
       initialCameraPosition: [0, -1, 4],
       initialCameraLookAt: [0, 0, 0],
       sharedMemoryForWorkers: Boolean(window.crossOriginIsolated),
-      sphericalHarmonicsDegree: fmt === "ply" ? 3 : 0,
-      antialiased: true,
+      // GaussianSplats3D renders SH degree 0-2; the .ply carries degree 3, the .splat only degree 0.
+      sphericalHarmonicsDegree: fmt === "ply" ? 2 : 0,
+      antialiased: trainedAntialiased,
     });
 
     viewer.addSplatScene(fileUrl, {
